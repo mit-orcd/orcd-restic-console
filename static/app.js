@@ -4,6 +4,11 @@ async function request(url, options = {}) {
     ...options,
   });
   if (!response.ok) {
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+      const payload = await response.json();
+      throw new Error(payload.error || "Request failed");
+    }
     const text = await response.text();
     throw new Error(text || "Request failed");
   }
@@ -247,25 +252,24 @@ restoreFilterMode?.addEventListener("change", () => {
   }
 });
 
-function renderFileList(paths, searchTerm) {
-  const filtered = searchTerm
-    ? paths.filter((p) => p.toLowerCase().includes(searchTerm.toLowerCase()))
-    : paths;
+function renderFileList(paths, searchTerm, truncated) {
   restoreFileList.innerHTML = "";
-  if (searchTerm && filtered.length === 0) {
+  if (searchTerm && paths.length === 0) {
     const msg = document.createElement("div");
     msg.className = "file-list-message";
     msg.textContent = "No paths matching \"" + searchTerm.replace(/</g, "&lt;") + "\"";
     restoreFileList.appendChild(msg);
     return;
   }
-  if (searchTerm && paths.length > 0) {
+  if (paths.length > 0) {
     const summary = document.createElement("div");
     summary.className = "file-list-summary";
-    summary.textContent = "Showing " + filtered.length + " of " + paths.length + " paths";
+    summary.textContent = truncated
+      ? "Showing the first " + paths.length + " matching paths; narrow the search for more."
+      : "Showing " + paths.length + (searchTerm ? " matching" : "") + " paths.";
     restoreFileList.appendChild(summary);
   }
-  filtered.forEach((p) => {
+  paths.forEach((p) => {
     const line = document.createElement("div");
     line.className = "file-line";
     line.textContent = p;
@@ -280,6 +284,8 @@ function renderFileList(paths, searchTerm) {
   });
 }
 
+let fileSearchController = null;
+
 restoreLoadFiles?.addEventListener("click", async () => {
   const repo = getEffectiveRepo();
   const snapshot = restoreSnapshot.value;
@@ -288,20 +294,42 @@ restoreLoadFiles?.addEventListener("click", async () => {
     return;
   }
   const searchTerm = document.getElementById("restore-file-search")?.value?.trim() || "";
+  if (!searchTerm) {
+    alert("Enter a file or directory name to search for.");
+    return;
+  }
+  fileSearchController?.abort();
+  fileSearchController = new AbortController();
+  const controller = fileSearchController;
+  restoreLoadFiles.disabled = true;
   restoreFileList.innerHTML = "<span class=\"loading\">Loading…</span>";
   restoreFileListContainer.style.display = "block";
   try {
     const data = await request(
-      `/api/recovery/ls?repo=${encodeURIComponent(repo)}&snapshot=${encodeURIComponent(snapshot)}`
+      `/api/recovery/search?repo=${encodeURIComponent(repo)}&snapshot=${encodeURIComponent(snapshot)}&q=${encodeURIComponent(searchTerm)}`,
+      { signal: controller.signal }
     );
     const paths = data.paths || [];
-    renderFileList(paths, searchTerm);
+    renderFileList(paths, searchTerm, Boolean(data.truncated));
   } catch (err) {
+    if (err.name === "AbortError") return;
     restoreFileList.innerHTML = "";
     const errEl = document.createElement("div");
     errEl.className = "error";
     errEl.textContent = err.message;
     restoreFileList.appendChild(errEl);
+  } finally {
+    if (fileSearchController === controller) {
+      fileSearchController = null;
+      restoreLoadFiles.disabled = false;
+    }
+  }
+});
+
+document.getElementById("restore-file-search")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    restoreLoadFiles?.click();
   }
 });
 
@@ -388,6 +416,8 @@ restoreRunBtn?.addEventListener("click", async () => {
 });
 
 restoreCancelBtn?.addEventListener("click", () => {
+  fileSearchController?.abort();
+  fileSearchController = null;
   if (restoreFrom?.options?.length > 1) restoreFrom.value = restoreFrom.options[1].value;
   else restoreFrom.value = "";
   restoreRepo.innerHTML = "<option value=\"\">— Select repository —</option>";

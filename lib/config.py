@@ -19,6 +19,7 @@ class AppConfig:
     keep_daily: int
     keep_weekly: int
     ls_max_paths: Optional[int]
+    search_timeout_seconds: int
     log_dir: str
     job_store: str
     restore_root: str
@@ -68,6 +69,9 @@ class ConfigStore:
             keep_daily=int(restic.get("keep_daily", 14)),
             keep_weekly=int(restic.get("keep_weekly", 2)),
             ls_max_paths=(int(restic["ls_max_paths"]) if restic.get("ls_max_paths") else None),
+            search_timeout_seconds=int(
+                restic.get("search_timeout_seconds", restic.get("ls_timeout_seconds", 240))
+            ),
             log_dir=paths.get("log_dir", "./data/logs"),
             job_store=paths.get("job_store", "./data/job_history.json"),
             restore_root=paths.get("restore_root", "/mnt/restores"),

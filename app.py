@@ -9,6 +9,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from lib.auth import get_all_roles, update_user_password, verify_user
@@ -16,6 +17,11 @@ from lib.config import AppConfig, ConfigStore
 from lib.jobs import JobManager
 from lib.logutil import setup_app_logging
 from lib.recovery_roots import RecoveryRootsStore, list_allowed_roots
+from lib.recovery_validation import (
+    validate_recovery_repo,
+    validate_restore_filters as _validate_restore_filters,
+    validate_snapshot as _validate_snapshot,
+)
 from lib.restic import ResticConfig, ResticService, run_command
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -39,6 +45,14 @@ app.secret_key = app_config.secret_key
 # Behind nginx/Apache reverse proxy: set ORCD_BEHIND_PROXY=1 so redirects and url_for use correct scheme/host
 if os.environ.get("ORCD_BEHIND_PROXY") == "1":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1, x_prefix=1)
+
+
+@app.errorhandler(HTTPException)
+def api_http_error(exc: HTTPException) -> Any:
+    """Keep API errors machine-readable instead of returning an HTML error page."""
+    if request.path.startswith("/api/"):
+        return jsonify({"error": exc.description}), exc.code
+    return exc
 
 
 def _require_auth():
@@ -189,9 +203,9 @@ def _log_path(fs_id: str, action: str) -> Path:
     return _resolve_app_path(app_config.log_dir) / f"{fs_id}-{action}-{stamp}.log"
 
 
-# Memoize recovery `ls` results. A snapshot's tree is immutable for a given ID, so the
-# path list is safe to reuse; this avoids re-spawning restic (and re-reading metadata over
-# the mount) on repeat browsing of the same snapshot. Bounded TTL/LRU keeps memory in check.
+# Memoize native recovery search results. A snapshot's tree is immutable for a given ID,
+# so matches are safe to reuse; avoid caching the mutable `latest` alias below.
+# Bounded TTL/LRU keeps memory in check.
 _LS_CACHE_MAXSIZE = 16
 _LS_CACHE_TTL = 600.0
 _ls_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -316,6 +330,15 @@ def _recovery_repo_root(root_key: str) -> Path:
     if root_key == "software":
         return Path(app_config.backup_software)
     abort(400, "unknown recovery root")
+
+
+def _validate_recovery_repo(repo: str) -> str:
+    roots = [
+        entry["path"]
+        for entry in recovery_roots_store.load()
+        if entry.get("path")
+    ]
+    return validate_recovery_repo(repo, roots)
 
 
 def _restore_log_path() -> Path:
@@ -627,49 +650,82 @@ def list_recovery_snapshots() -> Any:
     repo = request.args.get("repo")
     if not repo:
         abort(400, "repo path is required")
+    try:
+        repo = _validate_recovery_repo(repo)
+    except ValueError as exc:
+        abort(400, str(exc))
     repo_path = Path(repo)
-    if not repo_path.exists() or not repo_path.is_dir():
-        abort(404, "repo path not found")
     log_path = _log_path(repo_path.name, "snapshots")
     data = _snapshots_with_unlock(repo, log_path)
     return jsonify(data)
 
 
-def _ls_with_unlock(repo: str, snapshot: str, log_path: Path) -> tuple:
-    """Stream restic ls into a path list; if repo is locked, unlock and retry once.
+def _find_with_unlock(repo: str, snapshot: str, query: str, log_path: Path) -> tuple:
+    """Stream native restic find results; if repo is locked, unlock and retry once.
 
     Returns (paths, truncated). Output is streamed (not buffered whole) and capped at
     ls_max_paths to bound memory on very large repos.
     """
     max_paths = app_config.ls_max_paths
-    code, paths, stderr, truncated = restic_service.ls_paths(repo, snapshot, log_path, max_paths)
+    code, paths, stderr, truncated = restic_service.find_paths(
+        repo,
+        snapshot,
+        query,
+        log_path,
+        max_paths,
+        timeout=app_config.search_timeout_seconds,
+    )
     if code == 0:
         return paths, truncated
+    if code == 124:
+        abort(504, "Search exceeded the configured time limit; narrow the search term.")
     err = (stderr or "").lower()
     if "lock" in err or "locked" in err:
         restic_service.unlock(repo, log_path)
-        code, paths, stderr, truncated = restic_service.ls_paths(repo, snapshot, log_path, max_paths)
+        code, paths, stderr, truncated = restic_service.find_paths(
+            repo,
+            snapshot,
+            query,
+            log_path,
+            max_paths,
+            timeout=app_config.search_timeout_seconds,
+        )
         if code == 0:
             return paths, truncated
-    abort(500, stderr or "failed to list snapshot")
+        if code == 124:
+            abort(504, "Search exceeded the configured time limit; narrow the search term.")
+    abort(500, stderr or "failed to search snapshot")
 
 
-@app.route("/api/recovery/ls", methods=["GET"])
-def list_recovery_ls() -> Any:
+@app.route("/api/recovery/search", methods=["GET"])
+@app.route("/api/recovery/ls", methods=["GET"])  # compatibility for cached older frontends
+def search_recovery_snapshot() -> Any:
     repo = request.args.get("repo")
     snapshot = request.args.get("snapshot")
+    query = (request.args.get("q") or "").strip()
     if not repo or not snapshot:
         abort(400, "repo and snapshot are required")
+    if not query:
+        abort(400, "Enter a file or directory name to search for")
+    if len(query) > 256:
+        abort(400, "search query is too long")
+    try:
+        repo = _validate_recovery_repo(repo)
+        snapshot = _validate_snapshot(snapshot)
+    except ValueError as exc:
+        abort(400, str(exc))
 
-    cache_key = (repo, snapshot)
-    cached = _ls_cache_get(cache_key)
-    if cached is not None:
-        paths, truncated = cached
-        return jsonify({"paths": paths, "truncated": truncated, "cached": True})
+    cache_key = (repo, snapshot, query.casefold())
+    if snapshot != "latest":
+        cached = _ls_cache_get(cache_key)
+        if cached is not None:
+            paths, truncated = cached
+            return jsonify({"paths": paths, "truncated": truncated, "cached": True})
 
-    log_path = _log_path(Path(repo).name, "ls")
-    paths, truncated = _ls_with_unlock(repo, snapshot, log_path)
-    _ls_cache_put(cache_key, (paths, truncated))
+    log_path = _log_path(Path(repo).name, "find")
+    paths, truncated = _find_with_unlock(repo, snapshot, query, log_path)
+    if snapshot != "latest":
+        _ls_cache_put(cache_key, (paths, truncated))
     return jsonify({"paths": paths, "truncated": truncated, "cached": False})
 
 
@@ -684,6 +740,10 @@ def verify_recovery() -> Any:
     if not repo or not snapshot or not target_path:
         abort(400, "repo, snapshot_id and target_path are required")
     try:
+        repo = _validate_recovery_repo(repo)
+        snapshot = _validate_snapshot(snapshot)
+        include_paths = _validate_restore_filters(include_paths)
+        exclude_paths = _validate_restore_filters(exclude_paths)
         _allow_restore_target(target_path)
     except ValueError as e:
         abort(400, str(e))
@@ -709,6 +769,14 @@ def run_recovery_restore() -> Any:
     exclude_paths = payload.get("exclude_paths") or []
     if not repo or not snapshot_id or not target_path:
         abort(400, "repo, snapshot_id and target_path are required")
+    try:
+        repo = _validate_recovery_repo(repo)
+        snapshot_id = _validate_snapshot(snapshot_id)
+        include_paths = _validate_restore_filters(include_paths)
+        exclude_paths = _validate_restore_filters(exclude_paths)
+        target_path = _allow_restore_target(target_path)
+    except ValueError as exc:
+        abort(400, str(exc))
     job_log = _resolve_app_path(app_config.log_dir) / f"recovery-{time.strftime('%Y%m%d-%H%M%S')}.log"
     job_id = job_manager.submit(
         "recovery_restore",
